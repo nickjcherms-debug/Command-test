@@ -7,7 +7,6 @@ on:
   pull_request:
     paths:
       - "games/digimon/**"
-      - "client/src/games/digimon/**"
       - ".github/workflows/digimon-engine.yml"
   workflow_dispatch:
 

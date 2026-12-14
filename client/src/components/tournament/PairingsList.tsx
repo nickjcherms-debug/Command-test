@@ -7,7 +7,7 @@ import {
   gameWinsEntries,
   isPairingReportable,
   outcomeLabelKey,
-} from "../../games/mtg/routes/tournamentPageState";
+} from "../../pages/tournamentPageState";
 
 interface PairingsListProps {
   pairings: readonly TournamentPairingView[];

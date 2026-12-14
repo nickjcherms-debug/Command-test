@@ -7,7 +7,6 @@ on:
   pull_request:
     paths:
       - "games/lorcana/**"
-      - "client/src/games/lorcana/**"
       - ".github/workflows/lorcana-engine.yml"
   workflow_dispatch:
 
