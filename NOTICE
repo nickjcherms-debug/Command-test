@@ -1,0 +1,57 @@
+CommandTable.win
+Copyright 2026 CommandTable contributors
+
+CommandTable is a modified version of phase.rs
+(https://github.com/phase-rs/phase), Copyright 2024-2026 phase.rs contributors,
+used under the MIT License / Apache License 2.0. It has been renamed and
+changed (branding, AI difficulty levels, deck feeds, animations, card parser
+fixes, and deployment). The original copyright notices are retained below and
+in LICENSE-MIT and LICENSE-APACHE as those licenses require.
+
+phase.rs
+Copyright 2024-2026 phase.rs contributors
+
+The Digimon Card Game engine is built from Aegis
+(https://github.com/vinicius3333/aegis-digimon-tcg), Copyright (c) 2026
+Vinícius Luiz, used under the MIT License. Its source is fetched at build time
+from the commit pinned in games/digimon/aegis.json and is not stored in this
+repository; the built bundle carries Aegis's license notice. Digimon card text
+and artwork belong to Bandai and are not covered by that license.
+
+This project uses card data from the following sources:
+
+MTGJSON (https://mtgjson.com/)
+Licensed under the MIT License
+Card metadata including names, mana costs, types, oracle text, and other
+game-relevant fields is sourced from MTGJSON's open data sets.
+
+This project includes icon artwork from the following sources:
+
+Tabler Icons (https://tabler.io/icons)
+Licensed under the MIT License
+Copyright (c) 2020-2026 Paweł Kuna
+The turn-phase icon paths in client/src/components/controls/phaseIcons.tsx are
+adapted from Tabler Icons and used under the terms of the MIT License. The full
+license text follows:
+
+MIT License
+
+Copyright (c) 2020-2026 Paweł Kuna
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
