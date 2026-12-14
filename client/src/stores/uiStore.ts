@@ -1,0 +1,1035 @@
+import { create } from "zustand";
+import type {
+  ObjectAction,
+  ObjectId,
+  PlayerId,
+} from "../adapter/types";
+import {
+  DICE_RESULT_HOLD_MS,
+  DICE_RESULT_MIN_HOLD_MS,
+  DICE_ROLL_LANDING_TIMEOUT_MS,
+  DICE_ROLL_MIN_DURATION_MS,
+  TURN_BANNER_DURATION_MS,
+} from "../animation/types";
+import { usePreferencesStore } from "./preferencesStore";
+import { pointerOverCardHover } from "../utils/cardHoverProbe";
+import type { FilterKey } from "../components/modal/cardChoice/gridSelection";
+
+/**
+ * Ephemeral, player-selected blocker pairs. A creature can block more than one
+ * attacker, so the value is a set rather than a single attacker id.
+ */
+export type BlockerAssignments = Map<ObjectId, Set<ObjectId>>;
+export type PreviewPlacement = "cursor" | "side";
+/** The game menu drawer's sections. */
+export type GameMenuTab = "view" | "tools" | "game";
+export const GAME_MENU_TABS: readonly GameMenuTab[] = ["view", "tools", "game"];
+/** Where a preview was opened, for a surface that must close only its own. */
+export type PreviewSource = "playerHand" | "stack";
+export type DebugContextMenuSurface =
+  | "game"
+  | "zone-viewer"
+  | "debug-library-viewer";
+
+/** Flatten the UI's per-blocker representation at the engine action boundary. */
+export function blockerAssignmentPairs(
+  assignments: ReadonlyMap<ObjectId, ReadonlySet<ObjectId>>,
+): [ObjectId, ObjectId][] {
+  return Array.from(assignments, ([blockerId, attackerIds]) =>
+    Array.from(attackerIds, (attackerId): [ObjectId, ObjectId] => [blockerId, attackerId]),
+  ).flat();
+}
+
+/**
+ * A dice-roll / coin-flip moment to animate, surfaced from engine-authored
+ * `DieRolled` / `CoinFlipped` events. `context` is supplied by the delivering
+ * code path (the starting-player contest hand-off vs. an in-game roll), never
+ * inferred from event ordering. The engine owns the result; this is display.
+ */
+export type DiceRollPayload =
+  | {
+      kind: "die";
+      /** d-sides (e.g. 20 for the first-player contest, dN for card rolls). */
+      sides: number;
+      /** One entry per physical die shown. For the contest this is the FINAL
+       *  (decisive) round — kept for the no-rounds fallback and overlay keying.
+       *  `ignored` marks a CR 706.6-ignored die (engine `DieRollIgnored` event):
+       *  shown so players see what the lowest roll was, never a rules roll. */
+      rolls: { playerId: PlayerId; value: number; sides?: number; ignored?: boolean }[];
+      context: "startingPlayer" | "ability";
+      /** Starting-player contest (CR 103.1): the roll-off winner, from the engine's `StartingPlayerContest.winner` — the player who chooses who takes the first turn. */
+      winner?: PlayerId;
+      /** Starting-player contest only (CR 103.1): the roll-off by round. Round 0
+       *  is every seat; each later round is the previous round's tied-max group
+       *  that rerolled. Rendered round-by-round so the winner is always the high
+       *  roller of the round shown — never conflated across rounds (the bug that
+       *  made an eliminated seat's higher earlier die look like it beat the
+       *  winner's lower reroll). Absent for in-game `ability` rolls. */
+      rounds?: { playerId: PlayerId; value: number }[][];
+    }
+  | {
+      kind: "coin";
+      playerId: PlayerId;
+      /** The engine `won` flag (relative to the flipping player); the overlay
+       *  maps it to a heads/tails face (presentation choice, not engine data). */
+      won: boolean;
+      context: "startingPlayer" | "ability";
+    };
+
+/** A completed, public scry outcome. Counts originate in the engine event; the
+ * UI only controls how long the outcome remains visible. */
+export interface ScryOutcomePayload {
+  playerId: PlayerId;
+  topCount: number;
+  bottomCount: number;
+}
+
+/** Direct-manipulation state for the mobile hand's held-card preview. The
+ * engine-authored action set determines `playable` / whether `castReady` may
+ * ever become true; offsets and the release threshold are presentation only. */
+export interface MobileHandGesture {
+  objectId: ObjectId;
+  phase: "preview" | "drag";
+  sourceOrigin: {
+    bottom: number;
+    centerX: number;
+    height: number;
+    rotation: number;
+    top: number;
+    width: number;
+  };
+  offsetX: number;
+  offsetY: number;
+  playable: boolean;
+  castReady: boolean;
+}
+
+// Guard against spurious mouseleave events caused by Framer Motion layout
+// recalculations or pointer-events-auto overlays stealing focus from the card.
+// Clears are deferred — if the cursor is still over a card/preview element
+// when the timer fires, the clear is suppressed.
+let pendingClearTimer: ReturnType<typeof setTimeout> | null = null;
+// Deferred show for the configurable hover latency (cardPreviewHoverDelayMs).
+// A leave is verified after the existing 50ms layout-shift grace period before
+// this is cancelled. That distinction matters for animated card surfaces: a
+// transient leave can arrive while the pointer is still over the same card.
+interface PendingPreviewShow {
+  timer: ReturnType<typeof setTimeout> | null;
+  ready: boolean;
+  apply: () => void;
+}
+let pendingShow: PendingPreviewShow | null = null;
+// Counts the requests to show a preview (hover, immediate or sticky), so a caller waiting to
+// show one can tell a newer request came, even one already dismissed again.
+let previewRequestCount = 0;
+
+function cancelPendingShow(): void {
+  if (pendingShow?.timer != null) clearTimeout(pendingShow.timer);
+  pendingShow = null;
+}
+
+function flushPendingShow(): void {
+  if (!pendingShow?.ready) return;
+  const apply = pendingShow.apply;
+  pendingShow = null;
+  apply();
+}
+
+// Serial FIFOs for transient game outcomes. Full-screen dice/coin overlays and
+// board-visible scry notices each show one payload at a time, so simultaneous
+// outcomes play in event order instead of clobbering one another. The queues are
+// distinct from the board-event step queue (animationStore), which coordinates
+// spatial per-object effects.
+let diceAdvanceTimer: ReturnType<typeof setTimeout> | null = null;
+// The active auto-advancing roll while its dice or coin are still in the air.
+// Its first landing report (`settleDiceRoll`) swaps the landing wait for the
+// read-the-result countdown; any other report is ignored.
+let diceRollAwaitingLanding: DiceRollPayload | null = null;
+// When the active auto-advancing roll showed (`performance.now()`), for its
+// minimum time on screen. Monotonic, so a wall-clock step can't move it.
+let diceRollShownAt = 0;
+let scryOutcomeTimer: ReturnType<typeof setTimeout> | null = null;
+
+let turnBannerTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingTurnBanner: (() => void) | null = null;
+
+function cancelTurnBanner(): void {
+  if (turnBannerTimer !== null) {
+    clearTimeout(turnBannerTimer);
+    turnBannerTimer = null;
+  }
+  if (pendingTurnBanner !== null) {
+    document.removeEventListener("visibilitychange", pendingTurnBanner);
+    pendingTurnBanner = null;
+  }
+}
+
+// CR 103.1: the starting-player contest determines who's on the play — a moment
+// the player should acknowledge, not one that flashes by. It holds on screen
+// until the player dismisses it (backdrop tap / Escape, both via `skipDiceRoll`).
+// In-game ability rolls (planar die, "roll a dN") keep their timer so a run of
+// them advances hands-free. Keyed on the payload's own `context`, so a queue
+// that mixes kinds is handled correctly whatever the order.
+function autoAdvances(payload: DiceRollPayload): boolean {
+  return payload.context !== "startingPlayer";
+}
+
+// Cancel whatever the active roll is waiting on: its landing or its countdown.
+// Every path that moves off a roll clears both.
+function cancelDiceAdvance(): void {
+  if (diceAdvanceTimer) {
+    clearTimeout(diceAdvanceTimer);
+    diceAdvanceTimer = null;
+  }
+  diceRollAwaitingLanding = null;
+}
+
+// Arm (or deliberately withhold) the auto-advance timer for the now-active roll.
+// Single authority for the timer lifecycle: both the initial show (`flashDiceRoll`)
+// and each FIFO step (`advanceDiceQueue`) route through here so the
+// hold-for-input rule is applied in exactly one place.
+//
+// An ability roll's countdown starts when its dice land (`settleDiceRoll`), not
+// here: the 3D die only starts tumbling once its lazy chunk and WebGL are ready,
+// so a countdown from the show could close the overlay before the result is
+// seen. Until the landing, only the landing wait is armed.
+function scheduleDiceAdvance(payload: DiceRollPayload): void {
+  cancelDiceAdvance();
+  if (!autoAdvances(payload)) return;
+  diceRollAwaitingLanding = payload;
+  diceRollShownAt = performance.now();
+  diceAdvanceTimer = setTimeout(stallDiceRoll, DICE_ROLL_LANDING_TIMEOUT_MS);
+}
+
+// The landing never arrived (a 3D chunk that never loads, or a renderer that
+// stops drawing). The overlay shows the result as the static face, as it does
+// for a renderer that throws, and the countdown starts now, so no roll closes
+// without its result having shown.
+function stallDiceRoll(): void {
+  cancelDiceAdvance();
+  useUiStore.setState({ diceRollStalled: true });
+  startDiceResultHold();
+}
+
+// Count down once the active roll's result shows: the read beat, and never
+// sooner than DICE_ROLL_MIN_DURATION_MS × speed after the roll showed, so a
+// result that shows at once (a static face) stays about as long as an animated
+// roll does.
+// Speed is re-read here so a live Animation Speed change (incl. switching to
+// instant, which closes at once) applies to the countdown.
+function startDiceResultHold(): void {
+  const speed = usePreferencesStore.getState().animationSpeedMultiplier;
+  if (speed <= 0) {
+    diceAdvanceTimer = setTimeout(advanceDiceQueue, 0);
+    return;
+  }
+  // The floor keeps the result readable at fast speeds, where the beat would
+  // otherwise shrink to a few frames.
+  const readBeatMs = Math.max(DICE_RESULT_HOLD_MS * speed, DICE_RESULT_MIN_HOLD_MS);
+  const shownForMs = performance.now() - diceRollShownAt;
+  const minimumLeftMs = DICE_ROLL_MIN_DURATION_MS * speed - shownForMs;
+  diceAdvanceTimer = setTimeout(advanceDiceQueue, Math.max(readBeatMs, minimumLeftMs));
+}
+
+function advanceDiceQueue(): void {
+  const queue = useUiStore.getState().diceRollQueue;
+  if (queue.length === 0) {
+    cancelDiceAdvance();
+    useUiStore.setState({ diceRoll: null, diceRollStalled: false });
+    return;
+  }
+  const next = queue[0];
+  useUiStore.setState({ diceRoll: next, diceRollQueue: queue.slice(1), diceRollStalled: false });
+  scheduleDiceAdvance(next);
+}
+
+function scheduleScryOutcomeAdvance(): void {
+  if (scryOutcomeTimer) {
+    clearTimeout(scryOutcomeTimer);
+  }
+  scryOutcomeTimer = setTimeout(advanceScryOutcomeQueue, 4_000);
+}
+
+function advanceScryOutcomeQueue(): void {
+  const queue = useUiStore.getState().scryOutcomeQueue;
+  if (queue.length === 0) {
+    useUiStore.setState({ scryOutcome: null });
+    scryOutcomeTimer = null;
+    return;
+  }
+  const next = queue[0];
+  useUiStore.setState({ scryOutcome: next, scryOutcomeQueue: queue.slice(1) });
+  scheduleScryOutcomeAdvance();
+}
+
+interface UiStoreState {
+  selectedObjectId: ObjectId | null;
+  hoveredObjectId: ObjectId | null;
+  inspectedObjectId: ObjectId | null;
+  /** Public printed-card name retained by a historical log entry when its live
+   * object is no longer in the current game state. */
+  inspectedCardName: string | null;
+  inspectedFaceIndex: number;
+  /** Presentation requested by the element that opened the current preview. */
+  previewPlacement: PreviewPlacement;
+  /** UI surface that owns the active or pending preview, when cleanup must be
+   * scoped more narrowly than the inspected object's current zone. */
+  previewSource: PreviewSource | null;
+  altHeld: boolean;
+  /** Whether the Shift key is currently held. Drives the "shift" card-preview
+   *  mode (preview shows only while Shift is down). Tracked as held-state via
+   *  keydown/keyup (unlike altHeld, which press-toggles). */
+  shiftHeld: boolean;
+  selectedCardIds: ObjectId[];
+  autoPass: boolean;
+  combatMode: "attackers" | "blockers" | null;
+  selectedAttackers: ObjectId[];
+  /** The blocker awaiting its next assignment (two-click assignment flow).
+   *  Lifted out of `ActionButton`'s local state so the collapsed-pile picker
+   *  can also read it (`GroupedPermanent.tsx::pickerContext`), which local
+   *  state cannot reach. Reset by `clearCombatSelection`. */
+  pendingBlocker: ObjectId | null;
+  /** CR 702.22c: attacking bands declared this combat (each inner array is one
+   *  band of attacker ids). Empty when no bands are declared. */
+  attackerBands: ObjectId[][];
+  blockerAssignments: BlockerAssignments;
+  combatClickHandler: ((id: ObjectId) => void) | null;
+  previewSticky: boolean;
+  isDragging: boolean;
+  showTurnBanner: boolean;
+  turnBannerText: string;
+  turnBannerNumber: number | null;
+  /** Whether the banner announces the local viewer's own turn (drives styling). */
+  turnBannerIsYours: boolean;
+  /** Active dice-roll / coin-flip overlay payload, or null when idle. Set by
+   *  `flashDiceRoll`, auto-advanced through `diceRollQueue`, then cleared. */
+  diceRoll: DiceRollPayload | null;
+  /** Pending dice/coin overlays behind the active one. Simultaneous or
+   *  back-to-back rolls play serially instead of clobbering. */
+  diceRollQueue: DiceRollPayload[];
+  /** The active roll's landing never arrived in time, so the overlay shows its
+   *  result as the static face (as it does for a renderer that throws). */
+  diceRollStalled: boolean;
+  /** Active engine-authored public scry result, temporarily shown on board. */
+  scryOutcome: ScryOutcomePayload | null;
+  /** Pending public scry notices, shown FIFO after the active outcome. */
+  scryOutcomeQueue: ScryOutcomePayload[];
+  focusedOpponent: number | null;
+  pendingAbilityChoice: { objectId: ObjectId; actions: ObjectAction[] } | null;
+  /** Bumped each time a chooser is opened, so a new prompt is told apart from the
+   *  last even when it names the same object. Keys the chooser's remount (fresh
+   *  pointer guard) and resets the dialog host's peek. */
+  abilityChoicePromptSeq: number;
+  /** True while the pending chooser is slid away by the dialog host's peek.
+   *  Mirrored by `DialogHost`; the keyboard hook reads it so a hidden chooser
+   *  does not take keys that belong to the visible page. */
+  abilityChoicePeeked: boolean;
+  /** When non-null, the AttachmentsDialog is open showing every Aura
+   *  enchanting this player. Lives in uiStore (not local React state inside
+   *  the badge) so the dialog can be rendered as a child of `<DialogHost>`
+   *  — that's the only place where `fixed inset-0` dialog descendants
+   *  reliably anchor to the viewport. Rendering from inside HudPlate would
+   *  inherit Tailwind's `transform` containing block and shrink the
+   *  dialog. See DialogHost.tsx:113-122 for the contract. */
+  enchantmentsDialogPlayer: number | null;
+  /** When non-null, the AttachmentFan is open: a centered spread of this host
+   *  plus every permanent (Aura / Equipment / Fortification) attached to it,
+   *  each card carrying its own live selection affordance. Opened by clicking
+   *  a permanent-with-attachments during a target / board-choice prompt (so an
+   *  attached Equipment that overlaps its host is reachable) and by the host's
+   *  ⧉ badge for out-of-prompt viewing / re-equip. The object-host counterpart
+   *  to `enchantmentsDialogPlayer` (player-attached Aura curses, which still
+   *  use the modal AttachmentsDialog). Cleared by `clearPromptOverlayState`. */
+  attachmentFanHostId: ObjectId | null;
+  mobileHandOpen: boolean;
+  mobileHandGesture: MobileHandGesture | null;
+  /** Ephemeral hide-filter for the player's own hand (display-only). Lives here
+   *  rather than in `preferencesStore` so it resets each game (cleared by
+   *  `clearPromptOverlayState`) — a per-game focus aid, not a durable
+   *  preference. The companion sort lives in `preferencesStore.handSort`. */
+  handFilter: FilterKey;
+  debugPanelOpen: boolean;
+  /** Which top-level tab the debug panel shows. Lifted out of DebugPanel's
+   *  local state so entry points (Sandbox Tools nudge/button) can open the
+   *  panel straight to "actions" instead of the default "console" log view. */
+  debugPanelTab: "actions" | "rewind" | "console";
+  /** Local, non-persistent capture control for AI decision diagnostics. */
+  aiDecisionCaptureEnabled: boolean;
+  debugInteractionMode: boolean;
+  /** Whether the quick floating Click Mode control is pinned on-screen. The
+   *  mode itself stays in `debugInteractionMode`; this only controls access to
+   *  the fast toggle for repeated sandbox edits. */
+  debugClickModeButtonVisible: boolean;
+  debugContextMenu: {
+    objectId: ObjectId;
+    x: number;
+    y: number;
+    surface: DebugContextMenuSurface;
+  } | null;
+  /** Debug-only library browser: when set, a modal lists the player's full
+   *  library (in a stable randomized order) so individual cards can be moved to
+   *  any zone via the standard debug context menu. `null` when closed. */
+  debugLibraryViewer: { playerId: number } | null;
+  helpSheetOpen: boolean;
+  /** Whether the game menu's dropdown is open. The menu owns it; page chrome
+   *  painted above the board (the game-over review banner) reads it to step
+   *  out of the dropdown's way. */
+  gameMenuOpen: boolean;
+  /** The game menu drawer's selected section, kept across openings for the
+   *  life of the page so the drawer reopens where the player left it. */
+  gameMenuTab: GameMenuTab;
+  /** Whether the "Report a card problem" dialog is open. */
+  cardReportDialogOpen: boolean;
+  /** The card the open report dialog is about, or null for the full picker
+   *  list. Set when the player picked the card on the table or right-clicked
+   *  it; the dialog falls back to the list when the card is gone. */
+  cardReportFocusId: ObjectId | null;
+  /** Pick-a-card mode from the HUD report flag: the next card the player
+   *  clicks opens the report dialog for that card instead of acting on it. */
+  cardReportPicking: boolean;
+  /** Object currently being "previewed" by a debug-panel control (e.g. an
+   *  ObjectSelect dropdown option under the cursor). Drives a distinct,
+   *  always-obvious highlight on the board permanent / player avatar that is
+   *  intentionally separate from `hoveredObjectId` — most board elements
+   *  don't visibly react to plain hover, so a debug-panel preview needs its
+   *  own loud signal. */
+  debugHighlightedObjectId: ObjectId | null;
+  debugHighlightedPlayerId: number | null;
+  logPanelOpen: boolean;
+  /** Whether Flex Layout edit mode is active. Ephemeral (never persisted) — the
+   *  layout DATA lives in `preferencesStore.flexLayout`; this is just the
+   *  transient "the user is currently rearranging the board" toggle that gates
+   *  the edit overlay, widget dragging, and resize grabbers. */
+  flexEditMode: boolean;
+  /** Per-game override that forces Manual mana payment for the current game
+   *  only, without touching the persisted `spellPaymentMode` preference.
+   *  Ephemeral (never persisted) and reset on every game-session boundary
+   *  (see `clearPromptOverlayState`) so it can't leak across games. Manual
+   *  payment wins if EITHER this override or the durable preference is on. */
+  manualManaOverride: boolean;
+}
+
+interface UiStoreActions {
+  selectObject: (id: ObjectId | null) => void;
+  hoverObject: (id: ObjectId | null) => void;
+  /** `timing` defaults to "hover" (subject to the configurable preview latency);
+   *  "immediate" bypasses the delay for explicit-intent triggers (long-press). */
+  inspectObject: (
+    id: ObjectId | null,
+    faceIndex?: number,
+    timing?: "hover" | "immediate",
+    placement?: PreviewPlacement,
+    source?: PreviewSource,
+  ) => void;
+  /** Whether a card preview is shown, or asked for and waiting out the hover delay. */
+  isPreviewShownOrPending: () => boolean;
+  /** How many previews have been asked for so far; a later, larger value means a newer request. */
+  previewRequestMark: () => number;
+  /** Open a preview from an explicit interaction and keep it visible until a
+   * later outside interaction dismisses it. */
+  inspectObjectSticky: (
+    id: ObjectId,
+    faceIndex?: number,
+    placement?: PreviewPlacement,
+    fallbackCardName?: string,
+    source?: PreviewSource,
+  ) => void;
+  dismissPreview: () => void;
+  setAltHeld: (held: boolean) => void;
+  setShiftHeld: (held: boolean) => void;
+  addSelectedCard: (cardId: ObjectId) => void;
+  toggleSelectedCard: (cardId: ObjectId) => void;
+  cycleSelectedCard: (cardId: ObjectId, max: number) => void;
+  setGroupSelectedCards: (groupIds: ObjectId[], selectedIds: ObjectId[]) => void;
+  clearSelectedCards: () => void;
+  toggleAutoPass: () => void;
+  setCombatMode: (mode: "attackers" | "blockers" | null) => void;
+  toggleAttacker: (id: ObjectId) => void;
+  setGroupSelectedAttackers: (groupIds: ObjectId[], selectedIds: ObjectId[]) => void;
+  selectAllAttackers: (ids: ObjectId[]) => void;
+  setAttackerBands: (bands: ObjectId[][]) => void;
+  setPendingBlocker: (id: ObjectId | null) => void;
+  assignBlocker: (blockerId: ObjectId, attackerId: ObjectId) => void;
+  removeBlockerAssignment: (blockerId: ObjectId, attackerId?: ObjectId) => void;
+  /** Replace one blocker's assignments that lie within `groupIds` with
+   *  `attackerIds`, keeping its assignments outside the group untouched, and
+   *  dropping the blocker's key entirely when the result is empty. Mirrors
+   *  `setGroupSelectedAttackers`'s group-scoped replace. */
+  setGroupBlockerAssignments: (blockerId: ObjectId, groupIds: ObjectId[], attackerIds: ObjectId[]) => void;
+  clearCombatSelection: () => void;
+  setCombatClickHandler: (handler: ((id: ObjectId) => void) | null) => void;
+  setPreviewSticky: (sticky: boolean) => void;
+  setDragging: (dragging: boolean) => void;
+  flashTurnBanner: (text: string, turnNumber: number, isYourTurn: boolean, isCurrent?: () => boolean) => void;
+  /** Cancel visible and deferred banners at a game-session boundary. */
+  resetTurnBanner: () => void;
+  /** Show the dice-roll / coin-flip overlay for the engine's already-known
+   *  result. No-ops when animation speed is "instant" (0). */
+  flashDiceRoll: (payload: DiceRollPayload) => void;
+  /** Report that the active roll's dice or coin have landed, starting its
+   *  close countdown. Counts once per roll; a report for any other payload (a
+   *  skipped or superseded roll, or the contest, which holds for input) is
+   *  ignored. */
+  settleDiceRoll: (payload: DiceRollPayload) => void;
+  /** Clear the active dice overlay, pending queue, and advance timer. Called at
+   *  a game-session boundary (`sessionCleanup`) so rolls can't leak across games. */
+  resetDiceRoll: () => void;
+  /** Dismiss the current dice/coin overlay immediately (user tap-to-skip),
+   *  advancing to the next queued roll if any. */
+  skipDiceRoll: () => void;
+  /** Queue one public scry outcome for a short, non-interactive board notice. */
+  flashScryOutcome: (payload: ScryOutcomePayload) => void;
+  /** Clear the active and queued scry results on a game-session boundary. */
+  resetScryOutcome: () => void;
+  setFocusedOpponent: (id: number | null) => void;
+  setPendingAbilityChoice: (choice: { objectId: ObjectId; actions: ObjectAction[] } | null) => void;
+  setAbilityChoicePeeked: (peeked: boolean) => void;
+  setEnchantmentsDialogPlayer: (id: number | null) => void;
+  setAttachmentFanHost: (id: ObjectId | null) => void;
+  setMobileHandOpen: (open: boolean) => void;
+  setMobileHandGesture: (gesture: MobileHandGesture | null) => void;
+  setHandFilter: (filter: FilterKey) => void;
+  toggleDebugPanel: () => void;
+  setDebugPanelTab: (tab: "actions" | "rewind" | "console") => void;
+  setAiDecisionCaptureEnabled: (enabled: boolean) => void;
+  /** Open the debug panel directly to the Actions ("Sandbox Tools") tab. */
+  openSandboxTools: () => void;
+  toggleDebugInteractionMode: () => void;
+  toggleDebugClickModeButtonVisible: () => void;
+  openDebugContextMenu: (menu: {
+    objectId: ObjectId;
+    x: number;
+    y: number;
+    surface: DebugContextMenuSurface;
+  }) => void;
+  closeDebugContextMenu: () => void;
+  openDebugLibraryViewer: (playerId: number) => void;
+  closeDebugLibraryViewer: () => void;
+  setHelpSheetOpen: (open: boolean) => void;
+  toggleHelpSheet: () => void;
+  setGameMenuOpen: (open: boolean) => void;
+  setGameMenuTab: (tab: GameMenuTab) => void;
+  /** Open the report dialog: on one card when `focusObjectId` is given,
+   *  otherwise on the full picker list. Ends pick mode. */
+  openCardReportDialog: (focusObjectId?: ObjectId | null) => void;
+  closeCardReportDialog: () => void;
+  /** Switch the open dialog between one card and the picker list. */
+  setCardReportFocus: (focusObjectId: ObjectId | null) => void;
+  /** Enter pick-a-card mode (closes the game menu). */
+  startCardReportPick: () => void;
+  cancelCardReportPick: () => void;
+  /** Set or clear the debug-panel preview highlight for an object. */
+  setDebugHighlightedObjectId: (id: ObjectId | null) => void;
+  /** Set or clear the debug-panel preview highlight for a player. */
+  setDebugHighlightedPlayerId: (id: number | null) => void;
+  /** Engine-initiated visibility change. Does NOT remember the value. */
+  setLogPanelOpen: (open: boolean) => void;
+  /** User-initiated visibility change. Remembers the value for the next game. */
+  setLogPanelOpenByUser: (open: boolean) => void;
+  /** User-initiated visibility change. Remembers the value for the next game. */
+  toggleLogPanel: () => void;
+  setFlexEditMode: (active: boolean) => void;
+  toggleFlexEditMode: () => void;
+  setManualManaOverride: (on: boolean) => void;
+  toggleManualManaOverride: () => void;
+}
+
+export type UiStore = UiStoreState & UiStoreActions;
+
+export const useUiStore = create<UiStore>()((set, get) => ({
+  selectedObjectId: null,
+  hoveredObjectId: null,
+  inspectedObjectId: null,
+  inspectedCardName: null,
+  inspectedFaceIndex: 0,
+  previewPlacement: "cursor",
+  previewSource: null,
+  altHeld: false,
+  shiftHeld: false,
+  selectedCardIds: [],
+  autoPass: false,
+  combatMode: null,
+  selectedAttackers: [],
+  pendingBlocker: null,
+  attackerBands: [],
+  blockerAssignments: new Map(),
+  combatClickHandler: null,
+  previewSticky: false,
+  isDragging: false,
+  showTurnBanner: false,
+  turnBannerText: "",
+  turnBannerNumber: null,
+  turnBannerIsYours: false,
+  diceRoll: null,
+  diceRollQueue: [],
+  diceRollStalled: false,
+  scryOutcome: null,
+  scryOutcomeQueue: [],
+  focusedOpponent: null,
+  pendingAbilityChoice: null,
+  abilityChoicePromptSeq: 0,
+  abilityChoicePeeked: false,
+  enchantmentsDialogPlayer: null,
+  attachmentFanHostId: null,
+  mobileHandOpen: false,
+  mobileHandGesture: null,
+  handFilter: "none",
+  debugPanelOpen: false,
+  // Players open Sandbox Tools for its actions; the console is for developers.
+  debugPanelTab: "actions",
+  aiDecisionCaptureEnabled: false,
+  debugInteractionMode: false,
+  debugClickModeButtonVisible: false,
+  debugContextMenu: null,
+  debugLibraryViewer: null,
+  helpSheetOpen: false,
+  gameMenuOpen: false,
+  gameMenuTab: "game",
+  cardReportDialogOpen: false,
+  cardReportFocusId: null,
+  cardReportPicking: false,
+  debugHighlightedObjectId: null,
+  debugHighlightedPlayerId: null,
+  logPanelOpen: false,
+  flexEditMode: false,
+  manualManaOverride: false,
+
+  selectObject: (id) => set({ selectedObjectId: id }),
+  hoverObject: (id) => set({ hoveredObjectId: id }),
+  setDebugHighlightedObjectId: (id) => set({ debugHighlightedObjectId: id }),
+  setDebugHighlightedPlayerId: (id) => set({ debugHighlightedPlayerId: id }),
+  setAltHeld: (held) => set({ altHeld: held }),
+  setShiftHeld: (held) => set({ shiftHeld: held }),
+  isPreviewShownOrPending: () => get().inspectedObjectId != null || pendingShow != null,
+  previewRequestMark: () => previewRequestCount,
+  inspectObject: (id, faceIndex, timing = "hover", placement = "cursor", source) => {
+    if (id != null) {
+      previewRequestCount += 1;
+      // Setting a new inspection target: cancel any pending clear, and drop a
+      // pending delayed-show for a previous target before scheduling this one.
+      if (pendingClearTimer != null) {
+        clearTimeout(pendingClearTimer);
+        pendingClearTimer = null;
+      }
+      cancelPendingShow();
+      const applyInspect = () =>
+        set((s) => ({
+          inspectedObjectId: id,
+          inspectedCardName: null,
+          inspectedFaceIndex: faceIndex ?? 0,
+          previewPlacement: placement,
+          previewSource: source ?? null,
+          // Inspecting a DIFFERENT object replaces (dismisses) the previous
+          // preview, so a pinned Alt state must not leak onto the new card —
+          // Alt has to be pressed again to expand it. Re-inspecting the SAME
+          // object (e.g. a face flip or a re-hover) preserves the pin so the
+          // reader isn't kicked out mid-scroll.
+          altHeld: s.inspectedObjectId === id ? s.altHeld : false,
+        }));
+      // Configurable hover latency (cardPreviewHoverDelayMs). The delay gates only
+      // the FIRST appearance on a hover-capable device: while a preview is already
+      // open, sweeping to an adjacent card switches instantly, and the "shift"
+      // bind-key mode is keypress-triggered so it never waits (mutually exclusive
+      // with the latency). A 0ms delay (the default) keeps the prior instant feel.
+      const prefs = usePreferencesStore.getState();
+      const canHover =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(hover: hover)").matches;
+      const delay =
+        canHover &&
+        timing !== "immediate" &&
+        prefs.cardPreviewMode !== "shift" &&
+        get().inspectedObjectId == null
+          ? prefs.cardPreviewHoverDelayMs
+          : 0;
+      if (delay > 0) {
+        set({ previewSource: source ?? null });
+        const show: PendingPreviewShow = {
+          timer: null,
+          ready: false,
+          apply: applyInspect,
+        };
+        show.timer = setTimeout(() => {
+          show.timer = null;
+          if (pendingShow !== show) return;
+          // A leave inside the 50ms layout-shift grace period is still being
+          // verified. Mark the delay complete and let that verification either
+          // reveal the preview or cancel it, avoiding a one-frame flash.
+          if (pendingClearTimer != null) {
+            show.ready = true;
+            return;
+          }
+          pendingShow = null;
+          applyInspect();
+        }, delay);
+        pendingShow = show;
+      } else {
+        applyInspect();
+      }
+    } else {
+      // Defer the clear so spurious mouseleave from re-render-induced layout shifts
+      // is cancelled if a new inspectObject(id) arrives in the same frame. Keep a
+      // delayed show pending until this check resolves: cancelling it immediately
+      // made a configured hover delay uniquely vulnerable to transient leaves.
+      if (pendingClearTimer != null) return; // already scheduled
+      pendingClearTimer = setTimeout(() => {
+        pendingClearTimer = null;
+        // Alt PINS the preview (frozen in place — see CardPreview's cursor-follow
+        // effect). While pinned, a mouseleave must not dismiss it, so the user can
+        // traverse the gap from the card to the panel and click "Report a Problem"
+        // or scroll rulings. Toggling Alt off (or a click outside) still dismisses.
+        if (get().altHeld) return;
+        // Keep the preview (and finish a delay that already elapsed) when the
+        // pointer is still over an inspectable card. Ask the browser for its own
+        // `:hover` element rather than sampling elementFromPoint() against a
+        // JS-tracked pointer: that coordinate is only as fresh as the last
+        // `pointermove`, and over sparse/coalesced streams (remote-desktop / RDP
+        // webviews) it lands a few px off the card while the OS cursor is still
+        // on it — so a spurious Framer-Motion mouseleave's 50ms clear would
+        // false-fire and cancel a live preview (visible only with a non-zero
+        // hover delay, where the re-show is deferred rather than instant).
+        // `:hover` is the engine's continuous hit-test, correct with no
+        // pointermove event at all.
+        // A control of its own inside a card (`data-card-hover-exempt`) is not the card.
+        if (pointerOverCardHover()) {
+          flushPendingShow();
+          return;
+        }
+        cancelPendingShow();
+        set({
+          inspectedObjectId: null,
+          inspectedCardName: null,
+          inspectedFaceIndex: 0,
+          previewPlacement: "cursor",
+          previewSource: null,
+          previewSticky: false,
+          altHeld: false,
+        });
+      }, 50);
+    }
+  },
+
+  inspectObjectSticky: (id, faceIndex = 0, placement = "cursor", fallbackCardName, source) => {
+    previewRequestCount += 1;
+    if (pendingClearTimer != null) {
+      clearTimeout(pendingClearTimer);
+      pendingClearTimer = null;
+    }
+    cancelPendingShow();
+    set({
+      inspectedObjectId: id,
+      inspectedCardName: fallbackCardName ?? null,
+      inspectedFaceIndex: faceIndex,
+      previewPlacement: placement,
+      previewSource: source ?? null,
+      previewSticky: true,
+      altHeld: false,
+    });
+  },
+
+  dismissPreview: () => {
+    if (pendingClearTimer != null) {
+      clearTimeout(pendingClearTimer);
+      pendingClearTimer = null;
+    }
+    cancelPendingShow();
+    set({
+      inspectedObjectId: null,
+      inspectedCardName: null,
+      inspectedFaceIndex: 0,
+      previewPlacement: "cursor",
+      previewSource: null,
+      previewSticky: false,
+      altHeld: false,
+      mobileHandGesture: null,
+    });
+  },
+
+  addSelectedCard: (cardId) =>
+    set((state) => ({
+      selectedCardIds: [...state.selectedCardIds, cardId],
+    })),
+
+  toggleSelectedCard: (cardId) =>
+    set((state) => ({
+      selectedCardIds: state.selectedCardIds.includes(cardId)
+        ? state.selectedCardIds.filter((id) => id !== cardId)
+        : [...state.selectedCardIds, cardId],
+    })),
+
+  // Capped multi-select for "choose exactly N" prompts (e.g. London mulligan
+  // bottoming). Clicking a selected card deselects it; clicking an unselected
+  // card adds it while under `max`; clicking an unselected card at `max` evicts
+  // the oldest selection so the click swaps the choice instead of being ignored
+  // (a straight swap when max === 1).
+  cycleSelectedCard: (cardId, max) =>
+    set((state) => {
+      const selected = state.selectedCardIds;
+      if (selected.includes(cardId)) {
+        return { selectedCardIds: selected.filter((id) => id !== cardId) };
+      }
+      if (selected.length < max) {
+        return { selectedCardIds: [...selected, cardId] };
+      }
+      return { selectedCardIds: [...selected.slice(1), cardId] };
+    }),
+
+  setGroupSelectedCards: (groupIds, selectedIds) =>
+    set((state) => {
+      const groupIdSet = new Set(groupIds);
+      return {
+        selectedCardIds: [
+          ...state.selectedCardIds.filter((id) => !groupIdSet.has(id)),
+          ...selectedIds,
+        ],
+      };
+    }),
+
+  clearSelectedCards: () =>
+    set({
+      selectedCardIds: [],
+    }),
+
+  toggleAutoPass: () =>
+    set((state) => ({ autoPass: !state.autoPass })),
+
+  setCombatMode: (mode) => set({ combatMode: mode }),
+
+  toggleAttacker: (id) =>
+    set((state) => ({
+      selectedAttackers: state.selectedAttackers.includes(id)
+        ? state.selectedAttackers.filter((a) => a !== id)
+        : [...state.selectedAttackers, id],
+    })),
+
+  setGroupSelectedAttackers: (groupIds, selectedIds) =>
+    set((state) => {
+      const groupIdSet = new Set(groupIds);
+      return {
+        selectedAttackers: [
+          ...state.selectedAttackers.filter((id) => !groupIdSet.has(id)),
+          ...selectedIds,
+        ],
+      };
+    }),
+
+  selectAllAttackers: (ids) => set({ selectedAttackers: ids }),
+
+  setAttackerBands: (bands) => set({ attackerBands: bands }),
+
+  setPendingBlocker: (id) => set({ pendingBlocker: id }),
+
+  assignBlocker: (blockerId, attackerId) =>
+    set((state) => {
+      const next = new Map(state.blockerAssignments);
+      const attackerIds = new Set(next.get(blockerId));
+      attackerIds.add(attackerId);
+      next.set(blockerId, attackerIds);
+      return { blockerAssignments: next };
+    }),
+
+  removeBlockerAssignment: (blockerId, attackerId) =>
+    set((state) => {
+      const next = new Map(state.blockerAssignments);
+      if (attackerId === undefined) {
+        next.delete(blockerId);
+      } else {
+        const attackerIds = new Set(next.get(blockerId));
+        attackerIds.delete(attackerId);
+        if (attackerIds.size === 0) {
+          next.delete(blockerId);
+        } else {
+          next.set(blockerId, attackerIds);
+        }
+      }
+      return { blockerAssignments: next };
+    }),
+
+  setGroupBlockerAssignments: (blockerId, groupIds, attackerIds) =>
+    set((state) => {
+      const groupIdSet = new Set(groupIds);
+      const outsideGroup = new Set(
+        Array.from(state.blockerAssignments.get(blockerId) ?? []).filter(
+          (id) => !groupIdSet.has(id),
+        ),
+      );
+      const next = new Map(state.blockerAssignments);
+      const merged = new Set([...outsideGroup, ...attackerIds]);
+      if (merged.size === 0) {
+        next.delete(blockerId);
+      } else {
+        next.set(blockerId, merged);
+      }
+      return { blockerAssignments: next };
+    }),
+
+  clearCombatSelection: () =>
+    set({
+      combatMode: null,
+      selectedAttackers: [],
+      pendingBlocker: null,
+      attackerBands: [],
+      blockerAssignments: new Map(),
+      combatClickHandler: null,
+    }),
+
+  setCombatClickHandler: (handler) => set({ combatClickHandler: handler }),
+  setPreviewSticky: (sticky) => set({ previewSticky: sticky }),
+  setDragging: (dragging) => set({ isDragging: dragging }),
+  flashTurnBanner: (text, turnNumber, isYourTurn, isCurrent) => {
+    // Only the latest turn matters when a background tab catches up. Replace
+    // both the previous hide timer and any deferred visibility listener.
+    cancelTurnBanner();
+    const deferred = typeof document !== "undefined" && document.visibilityState !== "visible";
+    const show = () => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      cancelTurnBanner();
+      // Deferred turns may have been undone by an authoritative snapshot.
+      // Visible calls run before the remote snapshot commits, so do not gate them.
+      if (deferred && isCurrent && !isCurrent()) {
+        set({ showTurnBanner: false });
+        return;
+      }
+      // Re-read pacing on return: switching to instant while hidden must not
+      // resurrect a banner. Its full duration starts when it can be seen.
+      const prefs = usePreferencesStore.getState();
+      const duration = TURN_BANNER_DURATION_MS * prefs.animationSpeedMultiplier * prefs.pacingMultipliers.banners;
+      if (duration <= 0) {
+        set({ showTurnBanner: false });
+        return;
+      }
+      set({
+        showTurnBanner: true,
+        turnBannerText: text,
+        turnBannerNumber: turnNumber,
+        turnBannerIsYours: isYourTurn,
+      });
+      turnBannerTimer = setTimeout(() => {
+        turnBannerTimer = null;
+        set({ showTurnBanner: false });
+      }, duration);
+    };
+    if (deferred) {
+      set({ showTurnBanner: false });
+      pendingTurnBanner = show;
+      document.addEventListener("visibilitychange", show);
+    } else {
+      show();
+    }
+  },
+  resetTurnBanner: () => {
+    cancelTurnBanner();
+    set({ showTurnBanner: false, turnBannerText: "", turnBannerNumber: null, turnBannerIsYours: false });
+  },
+  flashDiceRoll: (payload) => {
+    // Instant speed (0) skips the overlay entirely. When a roll is already
+    // showing, queue this one so simultaneous/back-to-back rolls play serially
+    // instead of clobbering. `scheduleDiceAdvance` owns how long the active roll
+    // stays up: ability rolls wait for their dice to land, then count down
+    // (`settleDiceRoll`); the starting-player contest holds for player input.
+    const speed = usePreferencesStore.getState().animationSpeedMultiplier;
+    if (speed <= 0) return;
+    if (get().diceRoll === null) {
+      set({ diceRoll: payload, diceRollStalled: false });
+      scheduleDiceAdvance(payload);
+    } else {
+      set({ diceRollQueue: [...get().diceRollQueue, payload] });
+    }
+  },
+  settleDiceRoll: (payload) => {
+    // Only the active roll's first landing counts. A late report from a roll
+    // that was skipped or superseded would cut the next roll short, and a
+    // repeated one (an effect re-running) would push the countdown back.
+    if (payload !== diceRollAwaitingLanding) return;
+    cancelDiceAdvance();
+    startDiceResultHold();
+  },
+  resetDiceRoll: () => {
+    // Clears the active overlay, the pending queue, AND the module-level timer.
+    // Called at a game-session boundary (`sessionCleanup`) so an in-flight roll
+    // can't leak across games (the store is a module singleton that outlives
+    // the GamePage mount).
+    cancelDiceAdvance();
+    set({ diceRoll: null, diceRollQueue: [], diceRollStalled: false });
+  },
+  skipDiceRoll: () => {
+    // User tap-to-skip: advance now, so the next queued roll plays immediately
+    // or the overlay clears. Reuses the same FIFO drain as the timer, which
+    // cancels whatever the skipped roll was waiting on, so a skipped roll hands
+    // off to the next exactly as a timed one would (and the GamePage mulligan
+    // gate releases on schedule).
+    advanceDiceQueue();
+  },
+  flashScryOutcome: (payload) => {
+    if (get().scryOutcome === null) {
+      set({ scryOutcome: payload });
+      scheduleScryOutcomeAdvance();
+    } else {
+      set({ scryOutcomeQueue: [...get().scryOutcomeQueue, payload] });
+    }
+  },
+  resetScryOutcome: () => {
+    if (scryOutcomeTimer) {
+      clearTimeout(scryOutcomeTimer);
+      scryOutcomeTimer = null;
+    }
+    set({ scryOutcome: null, scryOutcomeQueue: [] });
+  },
+  setFocusedOpponent: (id) => set({ focusedOpponent: id }),
+  setPendingAbilityChoice: (choice) =>
+    set((state) => ({
+      pendingAbilityChoice: choice,
+      abilityChoicePromptSeq:
+        choice == null ? state.abilityChoicePromptSeq : state.abilityChoicePromptSeq + 1,
+    })),
+  setAbilityChoicePeeked: (peeked) => set({ abilityChoicePeeked: peeked }),
+  setEnchantmentsDialogPlayer: (id) => set({ enchantmentsDialogPlayer: id }),
+  setAttachmentFanHost: (id) => set({ attachmentFanHostId: id }),
+  setMobileHandOpen: (open) => set({ mobileHandOpen: open }),
+  setMobileHandGesture: (gesture) => set({ mobileHandGesture: gesture }),
+  setHandFilter: (filter) => set({ handFilter: filter }),
+  toggleDebugPanel: () => set((state) => ({ debugPanelOpen: !state.debugPanelOpen })),
+  setDebugPanelTab: (tab) => set({ debugPanelTab: tab }),
+  setAiDecisionCaptureEnabled: (enabled) => set({ aiDecisionCaptureEnabled: enabled }),
+  openSandboxTools: () => set({ debugPanelOpen: true, debugPanelTab: "actions" }),
+  toggleDebugInteractionMode: () => set((state) => ({
+    debugInteractionMode: !state.debugInteractionMode,
+    debugContextMenu: null,
+  })),
+  toggleDebugClickModeButtonVisible: () =>
+    set((state) => ({ debugClickModeButtonVisible: !state.debugClickModeButtonVisible })),
+  openDebugContextMenu: (menu) => set({ debugContextMenu: menu, selectedObjectId: menu.objectId }),
+  closeDebugContextMenu: () => set({ debugContextMenu: null }),
+  openDebugLibraryViewer: (playerId) => set({ debugLibraryViewer: { playerId } }),
+  closeDebugLibraryViewer: () => set({ debugLibraryViewer: null }),
+  setHelpSheetOpen: (open) => set({ helpSheetOpen: open }),
+  toggleHelpSheet: () => set((state) => ({ helpSheetOpen: !state.helpSheetOpen })),
+  setGameMenuOpen: (open) => set({ gameMenuOpen: open }),
+  setGameMenuTab: (tab) => set({ gameMenuTab: tab }),
+  openCardReportDialog: (focusObjectId = null) =>
+    set({ cardReportDialogOpen: true, cardReportFocusId: focusObjectId, cardReportPicking: false }),
+  closeCardReportDialog: () => set({ cardReportDialogOpen: false, cardReportFocusId: null }),
+  setCardReportFocus: (focusObjectId) => set({ cardReportFocusId: focusObjectId }),
+  startCardReportPick: () => set({ cardReportPicking: true, gameMenuOpen: false }),
+  cancelCardReportPick: () => set({ cardReportPicking: false }),
+  // Engine-initiated visibility. Deliberately does NOT remember: the mount
+  // seed and the game-over reveal both open the panel without the user asking,
+  // and remembering those would re-open the log at the start of every game for
+  // a player who keeps it closed.
+  setLogPanelOpen: (open) => set({ logPanelOpen: open }),
+  // The single authority for a USER-initiated visibility change — it updates
+  // the live panel and remembers the choice for the next game. Every user entry
+  // point (game menu, board context menu, the panel's own ×) routes here, so no
+  // call site has to remember to persist.
+  setLogPanelOpenByUser: (open) => {
+    set({ logPanelOpen: open });
+    usePreferencesStore.getState().setLogPanelLastChoice(open ? "open" : "closed");
+  },
+  toggleLogPanel: () => get().setLogPanelOpenByUser(!get().logPanelOpen),
+  setFlexEditMode: (active) => set({ flexEditMode: active }),
+  toggleFlexEditMode: () => set((state) => ({ flexEditMode: !state.flexEditMode })),
+  setManualManaOverride: (on) => set({ manualManaOverride: on }),
+  toggleManualManaOverride: () =>
+    set((s) => ({ manualManaOverride: !s.manualManaOverride })),
+}));
